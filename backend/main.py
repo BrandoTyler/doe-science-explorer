@@ -202,23 +202,33 @@ async def stream_claude_agent(message: str, history: list):
             messages=messages,
         )
 
+        # Stream any text blocks first
         for block in response.content:
             if block.type == "text":
                 yield f"data: {json.dumps({'type': 'text', 'content': block.text})}\n\n"
 
-            elif block.type == "tool_use":
-                yield f"data: {json.dumps({'type': 'tool_call', 'tool': block.name, 'input': block.input})}\n\n"
-                result = await asyncio.to_thread(run_tool, block.name, block.input)
-                yield f"data: {json.dumps({'type': 'tool_result', 'tool': block.name, 'result': result})}\n\n"
+        # Collect ALL tool_use blocks from this response
+        tool_calls = [b for b in response.content if b.type == "tool_use"]
 
-                messages.append({"role": "assistant", "content": response.content})
-                messages.append({
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": block.id, "content": result}]
-                })
-                break
-        else:
+        if not tool_calls:
+            # No tools called — Claude is done
             break
+
+        # Run every tool call and collect results
+        tool_results = []
+        for block in tool_calls:
+            yield f"data: {json.dumps({'type': 'tool_call', 'tool': block.name, 'input': block.input})}\n\n"
+            result = await asyncio.to_thread(run_tool, block.name, block.input)
+            yield f"data: {json.dumps({'type': 'tool_result', 'tool': block.name, 'result': result})}\n\n"
+            tool_results.append({
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": result
+            })
+
+        # Add assistant turn and ALL tool results in one message
+        messages.append({"role": "assistant", "content": response.content})
+        messages.append({"role": "user", "content": tool_results})
 
         if response.stop_reason == "end_turn":
             break
